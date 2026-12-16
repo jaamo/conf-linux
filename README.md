@@ -9,6 +9,7 @@ so editing a file here edits the live config.
 | [`kitty/`](kitty/)           | kitty terminal               | `~/.config/kitty`              |
 | [`herdr/`](herdr/)           | herdr terminal multiplexer   | `~/.config/herdr/config.toml`  |
 | [`claudecode/`](claudecode/) | Claude Code settings, skills | files inside `~/.claude/`      |
+| [`action-menu/`](action-menu/) | Copilot-key action popup   | `~/bin/action-menu`            |
 
 Everything uses the **Catppuccin Mocha** theme.
 
