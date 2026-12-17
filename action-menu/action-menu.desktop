@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Action menu
+Comment=Copilot key popup (dev terminal, Bitwarden, Obsidian)
+Exec=sh -c 'exec "$HOME/bin/action-menu"'
+X-GNOME-Autostart-enabled=true
+NoDisplay=true

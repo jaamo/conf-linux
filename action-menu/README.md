@@ -10,7 +10,11 @@ press one key to pick an action:
 | `.` | Bring Bitwarden to the current workspace and raise it                   |
 | `-` | Bring Obsidian to the current workspace and raise it                    |
 
-Any other key, a click, or switching windows closes it. To add or change actions,
+You don't have to wait for it: press the Copilot key and the action key
+straight after each other, as fast as you like. The key is caught even before
+the menu is drawn.
+
+Any other key or a click closes it. To add or change actions,
 edit `ACTIONS` near the top of `action-menu`.
 
 The dev window is a kitty started with `--class dev-term`, running the `dev`
@@ -25,28 +29,40 @@ running, the menu starts it.
 
 ## Setup
 
-Link the script into `~/bin` and bind it to the Copilot key. The Copilot key
-sends Shift+Super+F23, which X reports as `XF86TouchpadOff`.
+The menu runs in the background from login and catches the Copilot key itself;
+it is not a Cinnamon shortcut. Link the script into `~/bin` and the autostart
+entry into `~/.config/autostart`, then start it once by hand:
 
 ```sh
-mkdir -p ~/bin
+mkdir -p ~/bin ~/.config/autostart
 ln -s ~/conf-linux/action-menu/action-menu ~/bin/action-menu
+ln -s ~/conf-linux/action-menu/action-menu.desktop ~/.config/autostart/
+setsid -f ~/bin/action-menu
 ```
 
-Then add the shortcut in System Settings -> Keyboard -> Shortcuts -> Custom
-Shortcuts, or from the shell (this overwrites custom shortcut slot `custom0`):
+After changing the script, restart it:
 
 ```sh
-kb=/org/cinnamon/desktop/keybindings
-dconf write $kb/custom-keybindings/custom0/name "'Action menu'"
-dconf write $kb/custom-keybindings/custom0/command "'$HOME/bin/action-menu'"
-dconf write $kb/custom-keybindings/custom0/binding "['<Shift><Super>TouchpadOff']"
-dconf write $kb/custom-list "['custom0']"
+pkill -f '^python3 .*/bin/action-menu'; setsid -f ~/bin/action-menu
 ```
 
-If Cinnamon keeps running an old command, restart it: Alt+F2, `r`, Enter.
+If it exits with "the Copilot key is taken", either it is already running or
+the key is still bound in System Settings -> Keyboard -> Shortcuts: remove
+that shortcut. To see what it receives, run it in a terminal with
+`ACTION_MENU_DEBUG=1`.
 
 ## Notes
+
+- Why a background process, not a Cinnamon shortcut: Cinnamon took over
+  200 ms to start a shortcut's command, so a key typed right after the
+  Copilot key reached the window underneath instead. And the Copilot key
+  can't be held: it sends Shift+Super+F23 (X calls it `XF86TouchpadOff`)
+  and lets go of all three after ~160 ms however long you press it.
+- Cinnamon grabs Super_L (its menu hotkey), so while the Copilot key is
+  down Cinnamon has the keyboard and an ordinary key grab never fires. The
+  menu watches XInput2 raw key events instead, which arrive whoever has
+  the keyboard, and takes the keyboard as soon as Cinnamon lets go. A key
+  pressed before that is read from the raw events.
 
 - The menu registers as a utility window, because Cinnamon fades in only
   normal windows and dialogs. That keeps it instant.

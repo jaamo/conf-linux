@@ -5,7 +5,18 @@
     .  Bitwarden      (moved to the current workspace and raised)
     -  Obsidian       (moved to the current workspace and raised)
 
-Any other key, or clicking elsewhere, closes the menu.
+Any other key, or a click, closes the menu.
+
+It runs in the background (started at login from ~/.config/autostart) and
+grabs the Copilot key itself, instead of being started by a Cinnamon
+shortcut. On the key press it takes the whole keyboard at once, so the next
+key is caught even when typed straight after the Copilot key, before the menu
+is drawn. Cinnamon took over 200 ms to start a shortcut's command, and the
+Copilot key can't be held: it releases itself after ~160 ms.
+
+The Copilot key sends Shift+Super+F23, which X reports as XF86TouchpadOff.
+It is grabbed with any modifiers, so it must not also be a Cinnamon shortcut.
+A second copy of the menu can't grab it either, so it says so and exits.
 
 The dev window is a kitty started with --class dev-term, so it can be found
 by its WM_CLASS no matter what herdr sets the title to. A new one runs the
@@ -13,16 +24,14 @@ by its WM_CLASS no matter what herdr sets the title to. A new one runs the
 
 Lives in ~/conf-linux/action-menu/, linked to ~/bin/action-menu.
 
-Bound in Cinnamon: System Settings -> Keyboard -> Shortcuts -> Custom
-Shortcuts -> "Action menu" (Copilot key = Shift+Super+F23, which X reports
-as XF86TouchpadOff).
-
-Requires: python3-gi (GTK 3), wmctrl, kitty, flatpak (for launching the apps).
+Requires: python3-gi (GTK 3), libX11, wmctrl, kitty, flatpak (for the apps).
 """
+import ctypes
 import math
 import os
 import re
 import subprocess
+import sys
 import time
 
 import cairo
@@ -31,7 +40,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("PangoCairo", "1.0")
-from gi.repository import Gdk, Gtk, Pango, PangoCairo  # noqa: E402
+from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
 DEV_DESKTOP = "1"  # wmctrl counts from 0, so 1 = Workspace 2
 DEV_CLASS = "dev-term"
@@ -127,13 +136,189 @@ def run_action(action):
         bring_here(action[1], action[2])
 
 
-class Menu(Gtk.Window):
+# --- Xlib through ctypes: the global key grab, and the keyboard grab while open
+
+class XKeyEvent(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong),
+                ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
+                ("window", ctypes.c_ulong), ("root", ctypes.c_ulong),
+                ("subwindow", ctypes.c_ulong), ("time", ctypes.c_ulong),
+                ("x", ctypes.c_int), ("y", ctypes.c_int),
+                ("x_root", ctypes.c_int), ("y_root", ctypes.c_int),
+                ("state", ctypes.c_uint), ("keycode", ctypes.c_uint),
+                ("same_screen", ctypes.c_int)]
+
+
+class XErrorEvent(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("display", ctypes.c_void_p),
+                ("resourceid", ctypes.c_ulong), ("serial", ctypes.c_ulong),
+                ("error_code", ctypes.c_ubyte), ("request_code", ctypes.c_ubyte),
+                ("minor_code", ctypes.c_ubyte)]
+
+
+class XIEventMask(ctypes.Structure):
+    _fields_ = [("deviceid", ctypes.c_int), ("mask_len", ctypes.c_int),
+                ("mask", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+class XGenericEventCookie(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong),
+                ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
+                ("extension", ctypes.c_int), ("evtype", ctypes.c_int),
+                ("cookie", ctypes.c_uint), ("data", ctypes.c_void_p)]
+
+
+class XIRawEvent(ctypes.Structure):  # only the fields we read
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong),
+                ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
+                ("extension", ctypes.c_int), ("evtype", ctypes.c_int),
+                ("time", ctypes.c_ulong), ("deviceid", ctypes.c_int),
+                ("sourceid", ctypes.c_int), ("detail", ctypes.c_int)]
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [("type", ctypes.c_int), ("xkey", XKeyEvent),
+                ("xcookie", XGenericEventCookie), ("pad", ctypes.c_long * 24)]
+
+
+KEY_PRESS, BUTTON_PRESS, GENERIC_EVENT = 2, 4, 35
+XI_ALL_MASTER_DEVICES, XI_RAW_KEY_PRESS = 1, 13
+BUTTON_PRESS_MASK = 1 << 2
+GRAB_MODE_ASYNC, GRAB_SUCCESS = 1, 0
+ANY_MODIFIER = 1 << 15
+XK_TOUCHPAD_OFF = 0x1008ffb1  # what X calls the Copilot key's F23
+# Not a choice: modifiers (Shift, Super, ...) and F23, as the Copilot key sends.
+IGNORED_KEYSYMS = set(range(0xffe1, 0xffef)) | {0xffd4}
+
+def debug(*a):
+    if os.environ.get("ACTION_MENU_DEBUG"):
+        print(f"{time.monotonic():.3f}", *a, file=sys.stderr, flush=True)
+
+
+ERROR_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(XErrorEvent))
+
+
+class Keys:
+    """Sees the Copilot key, and then takes the whole keyboard and pointer
+    until release().
+
+    Cinnamon grabs Super_L itself (the menu hotkey), and the Copilot key
+    presses Super first, so Cinnamon holds the keyboard until the key lets go
+    (~160 ms) and a plain key grab never sees it. XInput2 raw key events still
+    arrive during another client's grab: they tell us the Copilot key was
+    pressed, and which key came next before we could take the keyboard.
+    The plain grab on the key is kept as a lock against a second copy."""
+
     def __init__(self):
+        x = self.x = ctypes.CDLL("libX11.so.6")
+        x.XOpenDisplay.restype = ctypes.c_void_p
+        x.XDefaultRootWindow.restype = ctypes.c_ulong
+        x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x.XKeysymToKeycode.restype = ctypes.c_ubyte
+        x.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x.XLookupKeysym.restype = ctypes.c_ulong
+        x.XLookupKeysym.argtypes = [ctypes.POINTER(XKeyEvent), ctypes.c_int]
+        self.errors = []
+        # Without this, an X error (e.g. the key is already grabbed) kills us.
+        self._handler = ERROR_HANDLER(lambda _d, e: self.errors.append(e.contents.error_code) or 0)
+        x.XSetErrorHandler(self._handler)
+
+        self.dpy = ctypes.c_void_p(x.XOpenDisplay(None))
+        if not self.dpy:
+            sys.exit("action-menu: can't open the X display")
+        self.root = ctypes.c_ulong(x.XDefaultRootWindow(self.dpy))
+        self.keycode = x.XKeysymToKeycode(self.dpy, XK_TOUCHPAD_OFF)
+        x.XGrabKey(self.dpy, self.keycode, ANY_MODIFIER, self.root, 0,
+                   GRAB_MODE_ASYNC, GRAB_MODE_ASYNC)
+        x.XSync(self.dpy, 0)
+        if self.errors:
+            sys.exit("action-menu: the Copilot key is taken: is action-menu already "
+                     "running, or is the key still a Cinnamon shortcut?")
+
+        opcode, ev_base, err_base = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        if not x.XQueryExtension(self.dpy, b"XInputExtension", ctypes.byref(opcode),
+                                 ctypes.byref(ev_base), ctypes.byref(err_base)):
+            sys.exit("action-menu: X has no XInput extension")
+        self.xi_opcode = opcode.value
+        bits = (ctypes.c_ubyte * 4)()
+        bits[XI_RAW_KEY_PRESS >> 3] |= 1 << (XI_RAW_KEY_PRESS & 7)
+        mask = XIEventMask(XI_ALL_MASTER_DEVICES, len(bits), bits)
+        ctypes.CDLL("libXi.so.6").XISelectEvents(self.dpy, self.root, ctypes.byref(mask), 1)
+        x.XkbKeycodeToKeysym.restype = ctypes.c_ulong
+        x.XkbKeycodeToKeysym.argtypes = [ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_int, ctypes.c_int]
+        x.XFlush(self.dpy)
+        self.grabbed = False
+
+    def fileno(self):
+        return self.x.XConnectionNumber(self.dpy)
+
+    def try_grab(self):
+        """Try once to take the keyboard and pointer; fails while Cinnamon
+        still holds the keyboard. True once grabbed."""
+        if not self.grabbed:
+            r = self.x.XGrabKeyboard(self.dpy, self.root, 0, GRAB_MODE_ASYNC,
+                                     GRAB_MODE_ASYNC, ctypes.c_ulong(0))
+            if r == GRAB_SUCCESS:
+                self.grabbed = True
+                self.x.XGrabPointer(self.dpy, self.root, 0, ctypes.c_uint(BUTTON_PRESS_MASK),
+                                    GRAB_MODE_ASYNC, GRAB_MODE_ASYNC, ctypes.c_ulong(0),
+                                    ctypes.c_ulong(0), ctypes.c_ulong(0))
+                self.x.XFlush(self.dpy)
+        return self.grabbed
+
+    def release(self):
+        self.grabbed = False
+        self.x.XUngrabKeyboard(self.dpy, ctypes.c_ulong(0))
+        self.x.XUngrabPointer(self.dpy, ctypes.c_ulong(0))
+        self.x.XFlush(self.dpy)
+
+    def _key(self, sym):
+        if sym in IGNORED_KEYSYMS:
+            return None
+        return chr(sym) if 0x20 <= sym < 0x7f else ""
+
+    def events(self):
+        """Waiting events as (source, what): source "raw" (seen during any
+        grab) or "grab" (delivered to us); what is "copilot", "click", or a
+        pressed key as a str ("" for a key with no character). Keysyms are
+        unshifted, so , counts even with Shift still down."""
+        ev = XEvent()
+        while self.x.XPending(self.dpy):
+            self.x.XNextEvent(self.dpy, ctypes.byref(ev))
+            if ev.type == BUTTON_PRESS:
+                yield "grab", "click"
+            elif ev.type == KEY_PRESS:
+                if ev.xkey.keycode == self.keycode:
+                    yield "grab", "copilot"
+                else:
+                    key = self._key(self.x.XLookupKeysym(ctypes.byref(ev.xkey), 0))
+                    if key is not None:
+                        yield "grab", key
+            elif ev.type == GENERIC_EVENT and ev.xcookie.extension == self.xi_opcode:
+                code = None
+                if self.x.XGetEventData(self.dpy, ctypes.byref(ev.xcookie)):
+                    if ev.xcookie.evtype == XI_RAW_KEY_PRESS:
+                        code = ctypes.cast(ev.xcookie.data, ctypes.POINTER(XIRawEvent)).contents.detail
+                    self.x.XFreeEventData(self.dpy, ctypes.byref(ev.xcookie))
+                if code == self.keycode:
+                    yield "raw", "copilot"
+                elif code is not None:
+                    key = self._key(self.x.XkbKeycodeToKeysym(self.dpy, code, 0, 0))
+                    if key is not None:
+                        yield "raw", key
+
+class Menu(Gtk.Window):
+    """The popup, built once and shown on each Copilot key press."""
+
+    def __init__(self, keys):
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.keys = keys
+        self.open = False
         self.set_decorated(False)
         self.set_keep_above(True)
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
+        self.set_accept_focus(False)  # the keys come through our grab
         # Cinnamon only animates NORMAL and DIALOG windows: UTILITY skips the fade.
         self.set_type_hint(Gdk.WindowTypeHint.UTILITY)
         self.set_position(Gtk.WindowPosition.CENTER_ALWAYS)
@@ -142,26 +327,43 @@ class Menu(Gtk.Window):
         if visual is not None:
             self.set_visual(visual)
         self.set_default_size(WIDTH, PAD * 2 + ROW_H * len(ACTIONS))
-
         self.connect("draw", self.on_draw)
-        self.connect("key-press-event", self.on_key)
-        self.connect("focus-out-event", lambda *_: Gtk.main_quit())
-        self.connect("button-press-event", lambda *_: Gtk.main_quit())
-        self.connect("map-event", self.on_map)
-        self.add_events(Gdk.EventMask.KEY_PRESS_MASK | Gdk.EventMask.BUTTON_PRESS_MASK)
-        self.chosen = None
+        GLib.io_add_watch(keys.fileno(), GLib.PRIORITY_HIGH, GLib.IO_IN, self.on_x)
 
-    def on_map(self, *_):
-        # Make sure keystrokes come to us even if the WM was slow to focus us.
-        self.present_with_time(Gtk.get_current_event_time() or Gdk.CURRENT_TIME)
-        seat = Gdk.Display.get_default().get_default_seat()
-        seat.grab(self.get_window(), Gdk.SeatCapabilities.KEYBOARD, False, None, None, None)
-
-    def on_key(self, _w, event):
-        ch = chr(Gdk.keyval_to_unicode(event.keyval) or 0)
-        self.chosen = next((a for k, _l, a in ACTIONS if k == ch), None)
-        Gtk.main_quit()
+    def on_x(self, *_):
+        for source, ev in self.keys.events():
+            debug(source, repr(ev), "open" if self.open else "closed",
+                  "grabbed" if self.keys.grabbed else "")
+            if not self.open:
+                if ev == "copilot":
+                    self.open = True
+                    self.keys.try_grab()
+                    self.show_all()
+                    if not self.keys.grabbed:
+                        GLib.timeout_add(2, self.retry_grab)
+                continue
+            if ev == "copilot":
+                continue  # pressed again, or seen twice (raw and grabbed): keep the menu
+            # The first key wins, however it came: raw while Cinnamon still has
+            # the keyboard, grabbed once we have it (raw events stop then).
+            # A late copy of it finds the menu closed and is ignored.
+            self.close(next((a for k, _l, a in ACTIONS if k == ev), None))
         return True
+
+    def retry_grab(self):
+        """Keep trying until Cinnamon lets go of the keyboard."""
+        if not self.open or self.keys.try_grab():
+            debug("grabbed" if self.open else "closed before grab")
+            return False
+        return True
+
+    def close(self, action):
+        self.open = False
+        self.hide()
+        self.keys.release()
+        if action:
+            # Let the menu really disappear first, so the WM raises the right window.
+            GLib.timeout_add(50, lambda: run_action(action) and False)
 
     def on_draw(self, _w, cr):
         w, h = self.get_allocated_width(), self.get_allocated_height()
@@ -210,17 +412,11 @@ class Menu(Gtk.Window):
         return False
 
 
+
 def main():
-    menu = Menu()
-    menu.show_all()
+    keys = Keys()
+    Menu(keys)
     Gtk.main()
-    menu.destroy()
-    while Gtk.events_pending():  # let the window actually disappear first
-        Gtk.main_iteration()
-    Gdk.Display.get_default().sync()
-    time.sleep(0.05)
-    if menu.chosen:
-        run_action(menu.chosen)
 
 
 if __name__ == "__main__":
